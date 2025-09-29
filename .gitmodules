@@ -1,0 +1,3 @@
+[submodule "time-series-classifier"]
+	path = time-series-classifier
+	url = https://github.com/nstrumenta/time-series-classifier.git

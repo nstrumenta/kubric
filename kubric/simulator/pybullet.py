@@ -16,6 +16,7 @@
 
 import functools
 import inspect
+import json
 import logging
 import pathlib
 import sys
@@ -25,6 +26,11 @@ from typing import Dict, List, Optional, Tuple, Union
 from kubric import core
 from kubric.redirect_io import RedirectStream
 import tensorflow as tf
+
+try:
+  from mcap.writer import Writer as McapWriter
+except ImportError:
+  McapWriter = None
 
 # --- hides the "pybullet build time: May 26 2021 18:52:36" message on import
 with RedirectStream(stream=sys.stderr):
@@ -59,9 +65,13 @@ class _BulletClient:
 class PyBullet(core.View):
   """Adds physics simulation on top of kb.Scene using PyBullet."""
 
-  def __init__(self, scene: core.Scene, scratch_dir=tempfile.mkdtemp()):
+  def __init__(self, scene: core.Scene, scratch_dir=tempfile.mkdtemp(), mcap_writer=None, mcap_file=None):
     self.scratch_dir = scratch_dir
     self._physics_client = _BulletClient(pb.DIRECT)  # pb.GUI
+    self.mcap_writer = mcap_writer
+    self.mcap_file = mcap_file
+    self.mcap_channel_ids = {}
+    self._mcap_initialized = False
 
     # --- Set some parameters to fix the sticky-walls problem; see
     # https://github.com/bulletphysics/bullet3/issues/3094
@@ -243,6 +253,11 @@ class PyBullet(core.View):
     steps_per_frame = self.scene.step_rate // self.scene.frame_rate
     max_step = (frame_end - frame_start + 1) * steps_per_frame
 
+    # Initialize MCAP writer if provided
+    if self.mcap_writer and not self._mcap_initialized:
+      self.setup_mcap_writer()
+      self.mcap_writer.start()
+
     obj_idxs = [
         self._physics_client.getBodyUniqueId(i)
         for i in range(self._physics_client.getNumBodies())
@@ -267,15 +282,25 @@ class PyBullet(core.View):
         del lateral_friction1, lateral_friction2  # < unused
         del lateral_friction_dir1, lateral_friction_dir2  # < unused
         if normal_force > 1e-6:
+          asset_a = self._obj_idx_to_asset(body_a)
+          asset_b = self._obj_idx_to_asset(body_b)
+          
           collisions.append({
-              "instances": (self._obj_idx_to_asset(body_b), self._obj_idx_to_asset(body_a)),
+              "instances": (asset_b, asset_a),
               "position": position_b,
               "contact_normal": contact_normal_b,
               "frame": current_step / steps_per_frame,
               "force": normal_force,
           })
+          
+          # Write collision to MCAP
+          if self.mcap_writer and self._mcap_initialized:
+            timestamp_ns = int((frame_start + current_step / steps_per_frame) * 1e9 / self.scene.frame_rate)
+            self.write_mcap_collision(asset_a, asset_b, position_b, contact_normal_b, normal_force, timestamp_ns)
 
       if current_step % steps_per_frame == 0:
+        frame_timestamp_ns = int((frame_start + current_step / steps_per_frame) * 1e9 / self.scene.frame_rate)
+        
         for obj_idx in obj_idxs:
           position, quaternion = self.get_position_and_rotation(obj_idx)
           velocity, angular_velocity = self.get_velocities(obj_idx)
@@ -284,6 +309,12 @@ class PyBullet(core.View):
           animation[obj_idx]["quaternion"].append(quaternion)
           animation[obj_idx]["velocity"].append(velocity)
           animation[obj_idx]["angular_velocity"].append(angular_velocity)
+          
+          # Write object state to MCAP 
+          if self.mcap_writer and self._mcap_initialized:
+            asset = self._obj_idx_to_asset(obj_idx)
+            if asset:  # Only write if we can identify the asset
+              self.write_mcap_object_state(asset, position, quaternion, velocity, angular_velocity, frame_timestamp_ns)
 
       self._physics_client.stepSimulation()
 
@@ -302,7 +333,115 @@ class PyBullet(core.View):
         obj.keyframe_insert("velocity", frame_id + frame_start)
         obj.keyframe_insert("angular_velocity", frame_id + frame_start)
 
+    # Finalize MCAP file
+    if self.mcap_writer and self._mcap_initialized:
+      self.mcap_writer.finish()
+
     return animation, collisions
+
+  def setup_mcap_writer(self):
+    """Setup MCAP writer with schemas and channels for simulation data"""
+    if not self.mcap_writer or self._mcap_initialized:
+      return
+    
+    # Register object state schema
+    object_state_schema = {
+      "title": "object_state",
+      "type": "object",
+      "properties": {
+        "object_id": {"type": "string"},
+        "position": {"type": "array", "items": {"type": "number"}},
+        "quaternion": {"type": "array", "items": {"type": "number"}},
+        "velocity": {"type": "array", "items": {"type": "number"}},
+        "angular_velocity": {"type": "array", "items": {"type": "number"}},
+        "timestamp": {"type": "integer"}
+      }
+    }
+    
+    object_schema_id = self.mcap_writer.register_schema(
+      name="object_state",
+      encoding="jsonschema", 
+      data=json.dumps(object_state_schema).encode()
+    )
+    
+    # Register collision schema
+    collision_schema = {
+      "title": "collision",
+      "type": "object",
+      "properties": {
+        "object_a": {"type": "string"},
+        "object_b": {"type": "string"},
+        "position": {"type": "array", "items": {"type": "number"}},
+        "contact_normal": {"type": "array", "items": {"type": "number"}},
+        "force": {"type": "number"},
+        "timestamp": {"type": "integer"}
+      }
+    }
+    
+    collision_schema_id = self.mcap_writer.register_schema(
+      name="collision",
+      encoding="jsonschema",
+      data=json.dumps(collision_schema).encode()
+    )
+    
+    # Register channels
+    self.mcap_channel_ids["object_states"] = self.mcap_writer.register_channel(
+      topic="object_states",
+      message_encoding="json",
+      schema_id=object_schema_id
+    )
+    
+    self.mcap_channel_ids["collisions"] = self.mcap_writer.register_channel(
+      topic="collisions", 
+      message_encoding="json",
+      schema_id=collision_schema_id
+    )
+    
+    self._mcap_initialized = True
+
+  def write_mcap_object_state(self, asset, position, quaternion, velocity, angular_velocity, timestamp):
+    """Write object state to MCAP file"""
+    if not self.mcap_writer or not self._mcap_initialized:
+      return
+      
+    data = {
+      "object_id": asset.name if hasattr(asset, 'name') else str(id(asset)),
+      "position": list(position),
+      "quaternion": list(quaternion), 
+      "velocity": list(velocity),
+      "angular_velocity": list(angular_velocity),
+      "timestamp": timestamp
+    }
+    
+    serialized = json.dumps(data)
+    self.mcap_writer.add_message(
+      self.mcap_channel_ids["object_states"],
+      log_time=timestamp,
+      publish_time=timestamp,
+      data=serialized.encode()
+    )
+    
+  def write_mcap_collision(self, asset_a, asset_b, position, contact_normal, force, timestamp):
+    """Write collision event to MCAP file"""
+    if not self.mcap_writer or not self._mcap_initialized:
+      return
+      
+    data = {
+      "object_a": asset_a.name if hasattr(asset_a, 'name') else str(id(asset_a)),
+      "object_b": asset_b.name if hasattr(asset_b, 'name') else str(id(asset_b)),
+      "position": list(position),
+      "contact_normal": list(contact_normal),
+      "force": force,
+      "timestamp": timestamp
+    }
+    
+    serialized = json.dumps(data)
+    self.mcap_writer.add_message(
+      self.mcap_channel_ids["collisions"],
+      log_time=timestamp,
+      publish_time=timestamp, 
+      data=serialized.encode()
+    )
 
   def _obj_idx_to_asset(self, idx):
     assets = [asset for asset in self.scene.assets if asset.linked_objects.get(self) == idx]

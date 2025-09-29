@@ -14,5 +14,9 @@ dist/
 *.blend*
 shapenet2kubric/shapenet2kubric.log
 examples/KuBasic/Cone/*
-Dockerfile
 output_tmp/*
+.nstrumenta/credentials/
+*.env
+# Added above: ignore local credentials & generic env files to avoid committing secrets
+# Local Nstrumenta credentials
+.nstrumenta/credentials/.env
